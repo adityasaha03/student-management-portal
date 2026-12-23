@@ -14,6 +14,19 @@ const localInput = (m: number) => {
   return d.toISOString().slice(0, 16);
 };
 
+async function fillQuestions(page: Page) {
+  for (const [i, q] of QUESTIONS.entries()) {
+    if (i > 0) await page.getByRole('button', { name: 'Add question' }).click();
+    const group = page.getByRole('group', { name: `Question ${i + 1}`, exact: true });
+    await group.getByLabel(`Question ${i + 1} text`).fill(q.question);
+    for (const [j, option] of q.options.entries()) {
+      await group.getByLabel(`Question ${i + 1} option ${j + 1}`, { exact: true }).fill(option);
+    }
+    await group.getByRole('radio', { name: `Correct option ${q.answer + 1}` }).check();
+    await group.getByLabel(`Question ${i + 1} marks`).fill(String(q.marks));
+  }
+}
+
 test.beforeEach(async ({ request }) => {
   await seedStudent(request, '3001', 'Quiz Quinn', 'C1');
   await seedStudent(request, '3002', 'Quiz Quincy', 'C1');
@@ -43,7 +56,7 @@ test.describe.serial('exam flow', () => {
     await page.getByPlaceholder('Exam title').fill(TITLE);
     await page.getByLabel('Opens at').fill(localInput(-1));
     await page.getByLabel('Closes at').fill(localInput(60));
-    await page.locator('textarea').first().fill(JSON.stringify(QUESTIONS));
+    await fillQuestions(page);
     await page.getByRole('button', { name: 'Create Exam' }).click();
 
     const item = page.getByRole('listitem').filter({ hasText: TITLE });
@@ -56,11 +69,12 @@ test.describe.serial('exam flow', () => {
   test('rejects invalid input when creating an exam', async ({ page }) => {
     await page.goto('/exams');
     await page.getByPlaceholder('Exam title').fill('Broken Exam');
-    await page.locator('textarea').fill('not json');
+    await page.getByLabel('Opens at').fill(localInput(-1));
+    await page.getByLabel('Closes at').fill(localInput(60));
     await page.getByRole('button', { name: 'Create Exam' }).click();
-    await expect(page.locator('p.error')).toBeVisible();
+    await expect(page.locator('p.error')).toContainText('question');
 
-    await page.locator('textarea').fill('[]');
+    await page.getByRole('button', { name: 'Remove question' }).click();
     await page.getByRole('button', { name: 'Create Exam' }).click();
     await expect(page.getByText('questions must be a non-empty array')).toBeVisible();
   });
@@ -128,4 +142,131 @@ test.describe.serial('exam flow', () => {
     await expect(row2).toContainText('Quiz Quincy');
     await expect(row2).toContainText('3 marks');
   });
+});
+
+test('EXAM-01: edit a future exam, preserve its link, then lock its grading fields once opened', async ({ page, request, browser, baseURL }) => {
+  const originalTitle = 'E2E Editable Future Exam';
+  const updatedTitle = 'E2E Editable Updated Exam';
+  const correctedTitle = 'E2E Editable Corrected Exam';
+  await page.goto('/exams');
+  await page.getByPlaceholder('Exam title').fill(originalTitle);
+  await page.getByLabel('Opens at').fill(localInput(30));
+  await page.getByLabel('Closes at').fill(localInput(90));
+  await fillQuestions(page);
+  await page.getByRole('button', { name: 'Create Exam' }).click();
+
+  const item = page.getByRole('listitem').filter({ hasText: originalTitle });
+  await expect(item).toBeVisible();
+  const link = await item.locator('code').innerText();
+  await item.getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByPlaceholder('Exam title')).toHaveValue(originalTitle);
+  const first = page.getByRole('group', { name: 'Question 1', exact: true });
+  await expect(first.getByLabel('Question 1 text')).toHaveValue(QUESTIONS[0].question);
+  await expect(first.getByLabel('Question 1 marks')).toBeEnabled();
+  await first.getByRole('radio', { name: 'Correct option 2' }).check();
+  await first.getByLabel('Question 1 marks').fill('4');
+  await first.getByRole('button', { name: 'Add option' }).click();
+  await first.getByLabel('Question 1 option 3', { exact: true }).fill('Berlin');
+  await page.getByPlaceholder('Exam title').fill(updatedTitle);
+  await page.getByRole('button', { name: 'Save Changes' }).click();
+
+  const updated = page.getByRole('listitem').filter({ hasText: updatedTitle });
+  await expect(updated.locator('code')).toHaveText(link);
+  await updated.getByRole('button', { name: 'Edit' }).click();
+  await expect(first.getByRole('radio', { name: 'Correct option 2' })).toBeChecked();
+  await expect(first.getByLabel('Question 1 marks')).toHaveValue('4');
+  await expect(first.getByLabel('Question 1 option 3', { exact: true })).toHaveValue('Berlin');
+  await page.getByLabel('Opens at').fill(localInput(-2));
+  await page.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(page.getByRole('button', { name: 'Create Exam' })).toBeVisible();
+
+  await updated.getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByText(/Changing answers or marks will regrade existing submissions/)).toBeVisible();
+  await expect(page.getByLabel('Opens at')).toBeDisabled();
+  await expect(page.getByLabel('Closes at')).toBeDisabled();
+  await expect(first.getByLabel('Question 1 marks')).toBeEnabled();
+  await expect(first.getByRole('radio', { name: 'Correct option 2' })).toBeEnabled();
+  await expect(first.getByRole('button', { name: 'Add option' })).toBeDisabled();
+  await expect(first.getByRole('button', { name: 'Remove option 3' })).toBeDisabled();
+  await expect(first.getByRole('button', { name: 'Remove question' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Add question' })).toBeDisabled();
+  const questionText = first.getByLabel('Question 1 text', { exact: true });
+  const optionText = first.getByLabel('Question 1 option 2', { exact: true });
+  await expect(questionText).toBeEditable();
+  await expect(optionText).toBeEditable();
+  await expect(optionText).toHaveValue('Rome');
+  await questionText.fill('Corrected question wording?');
+  await optionText.fill('Rome corrected');
+  await page.getByPlaceholder('Exam title').fill(correctedTitle);
+  await page.getByRole('button', { name: 'Save Changes' }).click();
+  await expect(page.getByRole('listitem').filter({ hasText: correctedTitle }).locator('code')).toHaveText(link);
+
+  await seedStudent(request, '3004', 'Edit Exam Student', 'C1');
+  const student = await publicPage(browser, baseURL);
+  try {
+    await student.goto(link);
+    await expect(student.getByRole('heading', { name: correctedTitle })).toBeVisible();
+    await student.getByPlaceholder('Roll number').fill('3004');
+    await student.getByRole('button', { name: 'Start' }).click();
+    await expect(student.getByText('Corrected question wording?')).toBeVisible();
+    await student.getByRole('radio', { name: 'Rome corrected', exact: true }).check();
+    await student.getByRole('radio', { name: '4', exact: true }).check();
+    await student.getByRole('button', { name: 'Submit Exam' }).click();
+    await expect(student.getByText('Your score: 7 / 7')).toBeVisible();
+  } finally {
+    await student.context().close();
+  }
+});
+
+test('EXAM-02: confirm regrading when changing answers and marks after start', async ({ page, request, browser, baseURL }) => {
+  const title = 'E2E Regrade Exam';
+  await seedStudent(request, '3005', 'Regrade Alice', 'C1');
+  await seedStudent(request, '3006', 'Regrade Bob', 'C1');
+
+  await page.goto('/exams');
+  await page.getByPlaceholder('Exam title').fill(title);
+  await page.getByLabel('Opens at').fill(localInput(-1));
+  await page.getByLabel('Closes at').fill(localInput(60));
+  await fillQuestions(page);
+  await page.getByRole('button', { name: 'Create Exam' }).click();
+
+  const item = page.getByRole('listitem').filter({ hasText: title });
+  await expect(item).toBeVisible();
+  const link = await item.locator('code').innerText();
+
+  const submitAs = async (roll: string, answers: [string, string]) => {
+    const student = await publicPage(browser, baseURL);
+    try {
+      await student.goto(link);
+      await student.getByPlaceholder('Roll number').fill(roll);
+      await student.getByRole('button', { name: 'Start' }).click();
+      await student.getByRole('radio', { name: answers[0], exact: true }).check();
+      await student.getByRole('radio', { name: answers[1], exact: true }).check();
+      await student.getByRole('button', { name: 'Submit Exam' }).click();
+      await expect(student.getByText(/Your score:/)).toBeVisible();
+    } finally {
+      await student.context().close();
+    }
+  };
+
+  // Original key: Paris (2 marks), 4 (3 marks) -> Alice: 5, Bob: 3
+  await submitAs('3005', ['Paris', '4']);
+  await submitAs('3006', ['Rome', '4']);
+
+  await page.goto('/exams');
+  await item.getByRole('button', { name: 'Edit' }).click();
+  const first = page.getByRole('group', { name: 'Question 1', exact: true });
+  await first.getByRole('radio', { name: 'Correct option 2' }).check();
+  await first.getByLabel('Question 1 marks').fill('4');
+  await page.getByRole('button', { name: 'Save Changes' }).click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('regrade 2 submissions');
+  await dialog.getByRole('button', { name: 'Save and regrade' }).click();
+
+  await expect(page.getByText('Regraded 2 submissions.')).toBeVisible();
+  await item.getByRole('link', { name: 'View submissions' }).click();
+  await expect(page.getByRole('listitem').filter({ hasText: '3005' })).toContainText('3 marks');
+  await expect(page.getByRole('listitem').filter({ hasText: '3006' })).toContainText('7 marks');
 });

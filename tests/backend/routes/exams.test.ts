@@ -50,7 +50,7 @@ describe('POST /api/exams', () => {
     expect(typeof data.id).toBe('number');
     expect(data.share_token).toBe('quiz-1');
     const stored = await t.db.getRepository(ExamEntity).findOneByOrFail({ id: data.id });
-    expect(JSON.parse(stored.questions)).toEqual(sampleQuestions);
+    expect(JSON.parse(stored.questions)).toEqual(sampleQuestions.map((q) => ({ type: 'single', ...q })));
   });
 
   it('builds a readable share token from the title, unique across exams', async () => {
@@ -81,6 +81,9 @@ describe('POST /api/exams', () => {
     it('a blank question text', () => bad([{ question: '   ', options: ['A', 'B'], answer: 0, marks: 2 }], /question/));
     it('a missing question text', () => bad([{ options: ['A', 'B'], answer: 0, marks: 2 }], /question/));
     it('a non-object question', () => bad(['Q1'], /question|must be of type object/));
+    it('an invalid question type', () => bad([{ type: 'multiple', question: 'Q1', options: ['A', 'B'], answer: 0, marks: 2 }], /type/));
+    it('an empty question type', () => bad([{ type: '', question: 'Q1', options: ['A', 'B'], answer: 0, marks: 2 }], /type/));
+    it('a non-string question type', () => bad([{ type: 123, question: 'Q1', options: ['A', 'B'], answer: 0, marks: 2 }], /type/));
   });
 
   it('rejects a missing title or missing questions', async () => {
@@ -94,7 +97,14 @@ describe('POST /api/exams', () => {
     const q = [{ question: ' Q1 ', options: ['A', ''], answer: 1, marks: 1.5, note: 'extra' }];
     const exam = await createExam(q);
     const stored = await t.db.getRepository(ExamEntity).findOneByOrFail({ id: exam.id });
-    expect(JSON.parse(stored.questions)).toEqual(q);
+    expect(JSON.parse(stored.questions)).toEqual(q.map((item) => ({ type: 'single', ...item })));
+  });
+
+  it('accepts an explicit type: "single" and stores it', async () => {
+    const typed = sampleQuestions.map((q) => ({ type: 'single', ...q }));
+    const exam = await createExam(typed);
+    const stored = await t.db.getRepository(ExamEntity).findOneByOrFail({ id: exam.id });
+    expect(JSON.parse(stored.questions)).toEqual(typed);
   });
 });
 
@@ -185,8 +195,8 @@ describe('GET /api/exams/:token (public)', () => {
     const data = expectSuccess(await request(t.app).get(`/api/exams/${exam.share_token}`));
     expect(data.title).toBe('Quiz 1');
     expect(data.questions).toEqual([
-      { question: 'Q1', options: ['A', 'B'], marks: 2 },
-      { question: 'Q2', options: ['A', 'B', 'C'], marks: 3 },
+      { type: 'single', question: 'Q1', options: ['A', 'B'], marks: 2 },
+      { type: 'single', question: 'Q2', options: ['A', 'B', 'C'], marks: 3 },
     ]);
     expect(JSON.stringify(data)).not.toContain('answer');
   });
@@ -403,5 +413,208 @@ describe('exam window', () => {
     await insertRow(t.db, ExamEntity, { title: 'Legacy', questions: JSON.stringify(sampleQuestions), share_token: 't-legacy' });
     expect(expectSuccess(await start('t-legacy', roll))).toEqual({ remaining_seconds: null });
     expect(expectSuccess(await submit('t-legacy', { roll_number: roll, answers: [0, 2] }))).toEqual({ score: 5, max_score: 5 });
+  });
+});
+
+describe('EXAM-01: edit an exam', () => {
+  const futureWindow = () => ({ starts_at: minutesFromNow(30), ends_at: minutesFromNow(90) });
+  const createEditable = async (window = futureWindow()) => {
+    const body = { title: 'Editable exam', questions: sampleQuestions, ...window, story: '# Before' };
+    const exam = expectSuccess(await t.admin.post('/api/exams').send(body), 201);
+    return { exam, body };
+  };
+  const update = (id: number | string, body: object) => t.admin.put(`/api/exams/${id}`).send(body);
+  const detail = async (id: number) => expectSuccess(await t.admin.get(`/api/exams/${id}/detail`));
+
+  it('allows all fields to change before opening and preserves the public link', async () => {
+    const { exam, body } = await createEditable();
+    const questions = [{ question: 'New Q', options: ['A', 'B', 'C'], answer: 1, marks: 7 }];
+    const next = { ...body, title: 'Renamed exam', questions, story: '  ', starts_at: minutesFromNow(40), ends_at: minutesFromNow(100) };
+    expect(expectSuccess(await update(exam.id, next))).toEqual({ id: exam.id, title: next.title, share_token: exam.share_token, regraded: 0 });
+    expect(await detail(exam.id)).toMatchObject({ ...next, story: null, share_token: exam.share_token });
+    expect(expectSuccess(await request(t.app).get(`/api/exams/${exam.share_token}`))).toMatchObject({ title: next.title, questions: [], story: null });
+  });
+
+  it('allows wording edits after opening and leaves existing and subsequent scores intact', async () => {
+    const { exam, body } = await createEditable(openWindow());
+    const roll = nextRoll();
+    await insertStudent(t.db, roll);
+    expect(expectSuccess(await submit(exam.share_token, { roll_number: roll, answers: [0, 2] }))).toEqual({ score: 5, max_score: 5 });
+
+    const questions = body.questions.map((q) => ({ ...q, question: `${q.question} corrected`, options: q.options.map((o) => `${o} corrected`) }));
+    const next = { ...body, title: 'Corrected title', story: '# Corrected', questions };
+    expectSuccess(await update(exam.id, next));
+    expect(await detail(exam.id)).toMatchObject({ ...next, share_token: exam.share_token });
+    expect(expectSuccess(await request(t.app).get(`/api/exams/${exam.share_token}`))).toEqual({
+      title: next.title, story: next.story, starts_at: body.starts_at, ends_at: body.ends_at,
+      questions: questions.map(({ answer, ...q }) => ({ type: 'single', ...q })),
+    });
+    expect((await t.db.getRepository(ExamSubmissionEntity).findOneByOrFail({ exam_id: exam.id })).score).toBe(5);
+    const other = nextRoll();
+    await insertStudent(t.db, other);
+    expect(expectSuccess(await submit(exam.share_token, { roll_number: other, answers: [0, 2] }))).toEqual({ score: 5, max_score: 5 });
+  });
+
+  it.each([
+    ['question count', (body: Awaited<ReturnType<typeof createEditable>>['body']) => ({ questions: [body.questions[0]] })],
+    ['option count', (body: Awaited<ReturnType<typeof createEditable>>['body']) => ({ questions: [{ ...body.questions[0], options: ['A', 'B', 'C'] }, body.questions[1]] })],
+    ['start time', () => ({ starts_at: minutesFromNow(30) })],
+    ['end time', () => ({ ends_at: minutesFromNow(120) })],
+    ['extra question fields', (body: Awaited<ReturnType<typeof createEditable>>['body']) => ({ questions: [{ ...body.questions[0], note: 'changed' }, body.questions[1]] })],
+  ] as const)('rejects a change to %s after opening without writing anything', async (_name, change) => {
+    const { exam, body } = await createEditable(openWindow());
+    expectFailure(await update(exam.id, { ...body, title: 'Must not save', ...change(body) }), 409, /after the exam has started/);
+    expect(await detail(exam.id)).toMatchObject({ ...body, share_token: exam.share_token });
+  });
+
+  it('returns 401 for anonymous detail and update, and 404 for missing or malformed IDs', async () => {
+    const { exam, body } = await createEditable();
+    expectFailure(await request(t.app).get(`/api/exams/${exam.id}/detail`), 401, 'Not authenticated');
+    expectFailure(await request(t.app).put(`/api/exams/${exam.id}`).send(body), 401, 'Not authenticated');
+    for (const id of ['99999999', 'not-an-id']) {
+      expectFailure(await t.admin.get(`/api/exams/${id}/detail`), 404, 'Exam not found');
+      expectFailure(await update(id, body), 404, 'Exam not found');
+    }
+  });
+
+  it('applies the create schema with strict types and rejects an invalid time window', async () => {
+    const { exam, body } = await createEditable();
+    expectFailure(await update(exam.id, { ...body, questions: [{ ...body.questions[0], marks: '2' }] }), 400, /marks/);
+    expectFailure(await update(exam.id, { ...body, questions: [] }), 400, 'questions must be a non-empty array');
+    expectFailure(await update(exam.id, { ...body, ends_at: body.starts_at }), 400, 'ends_at must be after starts_at');
+    expectFailure(await update(exam.id, { ...body, starts_at: null }), 400, /date-time/);
+    expect(await detail(exam.id)).toMatchObject(body);
+  });
+
+  it('treats legacy null times as started, but allows wording changes with null times preserved', async () => {
+    const id = await insertRow(t.db, ExamEntity, { title: 'Legacy', questions: JSON.stringify(sampleQuestions), share_token: 'legacy-edit' });
+    const body = { title: 'Legacy corrected', questions: sampleQuestions, starts_at: null, ends_at: null, story: ' ' };
+    expectSuccess(await update(id, body));
+    expect(await detail(id)).toMatchObject({ ...body, story: null, share_token: 'legacy-edit' });
+    expectFailure(await update(id, { ...body, ...futureWindow() }), 409, /times/);
+    expectFailure(await update(id, { ...body, questions: [sampleQuestions[0]] }), 409, /number of questions/);
+  });
+
+  it('locks closed exams on structure and times, and accepts equivalent timestamps with an explicit UTC offset', async () => {
+    const { exam, body } = await createEditable({ starts_at: minutesFromNow(-90), ends_at: minutesFromNow(-30) });
+    expectSuccess(await update(exam.id, { ...body, title: 'Closed corrected', starts_at: body.starts_at.replace('Z', '+00:00') }));
+    expectFailure(await update(exam.id, { ...body, questions: [body.questions[0]] }), 409, /number of questions/);
+  });
+});
+
+describe('EXAM-02: fix answers and marks after start with regrading', () => {
+  const update = (id: number, body: object) => t.admin.put(`/api/exams/${id}`).send(body);
+  const createOpen = async () => {
+    const body = { title: 'Regrade exam', questions: sampleQuestions, ...openWindow(), story: null };
+    const exam = expectSuccess(await t.admin.post('/api/exams').send(body), 201) as {
+      id: number;
+      title: string;
+      share_token: string;
+    };
+    return { exam, body };
+  };
+
+  it('regrades all existing submissions from stored answers when a correct answer changes', async () => {
+    const { exam, body } = await createOpen();
+    const [r1, r2] = [nextRoll(), nextRoll()];
+    await insertStudent(t.db, r1, 'A1', 'Student One');
+    await insertStudent(t.db, r2, 'A1', 'Student Two');
+
+    // Original key: Q1=0 (2 marks), Q2=2 (3 marks).
+    expect(expectSuccess(await submit(exam.share_token, { roll_number: r1, answers: [0, 2] }))).toEqual({ score: 5, max_score: 5 });
+    expect(expectSuccess(await submit(exam.share_token, { roll_number: r2, answers: [1, 2] }))).toEqual({ score: 3, max_score: 5 });
+
+    // Flip Q1 answer from 0 to 1.
+    const nextQuestions = [{ ...body.questions[0], answer: 1 }, body.questions[1]];
+    const res = expectSuccess(await update(exam.id, { ...body, questions: nextQuestions }));
+    expect(res).toEqual({ id: exam.id, title: body.title, share_token: exam.share_token, regraded: 2 });
+
+    const rows = expectSuccess(await t.admin.get(`/api/exams/${exam.id}/submissions`)) as { roll_number: string; score: number }[];
+    expect(rows.find((r) => r.roll_number === r1)?.score).toBe(3);
+    expect(rows.find((r) => r.roll_number === r2)?.score).toBe(5);
+
+    // Subsequent submissions use the updated answer key too.
+    const r3 = nextRoll();
+    await insertStudent(t.db, r3, 'A1', 'Student Three');
+    expect(expectSuccess(await submit(exam.share_token, { roll_number: r3, answers: [1, 2] }))).toEqual({ score: 5, max_score: 5 });
+  });
+
+  it('regrades submissions when marks change, including fractional marks', async () => {
+    const { exam, body } = await createOpen();
+    const [r1, r2] = [nextRoll(), nextRoll()];
+    await insertStudent(t.db, r1);
+    await insertStudent(t.db, r2);
+
+    await submit(exam.share_token, { roll_number: r1, answers: [0, 2] });
+    await submit(exam.share_token, { roll_number: r2, answers: [0, null] });
+
+    const nextQuestions = [
+      { ...body.questions[0], marks: 1.5 },
+      { ...body.questions[1], marks: 2.25 },
+    ];
+    const res = expectSuccess(await update(exam.id, { ...body, questions: nextQuestions }));
+    expect(res.regraded).toBe(2);
+
+    const rows = expectSuccess(await t.admin.get(`/api/exams/${exam.id}/submissions`)) as { roll_number: string; score: number }[];
+    expect(rows.find((r) => r.roll_number === r1)?.score).toBeCloseTo(3.75);
+    expect(rows.find((r) => r.roll_number === r2)?.score).toBeCloseTo(1.5);
+  });
+
+  it('does not regrade when only wording changes or when there are zero submissions', async () => {
+    const { exam, body } = await createOpen();
+    // Answer change with zero submissions returns regraded: 0.
+    const changedKey = [{ ...body.questions[0], answer: 1 }, body.questions[1]];
+    expect(expectSuccess(await update(exam.id, { ...body, questions: changedKey })).regraded).toBe(0);
+
+    const roll = nextRoll();
+    await insertStudent(t.db, roll);
+    await submit(exam.share_token, { roll_number: roll, answers: [1, 2] });
+
+    // Wording-only change leaves regraded: 0 and keeps the score intact.
+    const wordingOnly = changedKey.map((q) => ({ ...q, question: `${q.question} edited` }));
+    expect(expectSuccess(await update(exam.id, { ...body, title: 'Reworded', questions: wordingOnly })).regraded).toBe(0);
+    expect((await t.db.getRepository(ExamSubmissionEntity).findOneByOrFail({ exam_id: exam.id })).score).toBe(5);
+  });
+
+  it('still rejects changing the number of questions after start and keeps scores untouched', async () => {
+    const { exam, body } = await createOpen();
+    const roll = nextRoll();
+    await insertStudent(t.db, roll);
+    await submit(exam.share_token, { roll_number: roll, answers: [0, 2] });
+
+    expectFailure(await update(exam.id, { ...body, questions: [body.questions[0]] }), 409, /number of questions/);
+    expect((await t.db.getRepository(ExamSubmissionEntity).findOneByOrFail({ exam_id: exam.id })).score).toBe(5);
+  });
+});
+
+describe('legacy questions without type', () => {
+  it('loads publicly with type "single", grades submissions identically, and exports max score', async () => {
+    const [r1, r2] = [nextRoll(), nextRoll()];
+    await insertStudent(t.db, r1, 'A1', 'Legacy One');
+    await insertStudent(t.db, r2, 'A1', 'Legacy Two');
+    const examId = await insertRow(t.db, ExamEntity, {
+      title: 'Old Exam',
+      questions: JSON.stringify(sampleQuestions),
+      share_token: 't-old-no-type',
+    });
+
+    const pub = expectSuccess(await request(t.app).get('/api/exams/t-old-no-type'));
+    expect(pub.questions).toEqual([
+      { type: 'single', question: 'Q1', options: ['A', 'B'], marks: 2 },
+      { type: 'single', question: 'Q2', options: ['A', 'B', 'C'], marks: 3 },
+    ]);
+    expect(JSON.stringify(pub)).not.toContain('answer');
+
+    expect(expectSuccess(await t.admin.get(`/api/exams/${examId}/detail`)).questions).toEqual(
+      sampleQuestions.map((q) => ({ type: 'single', ...q })),
+    );
+
+    expect(expectSuccess(await submit('t-old-no-type', { roll_number: r1, answers: [0, 2] }))).toEqual({ score: 5, max_score: 5 });
+    expect(expectSuccess(await submit('t-old-no-type', { roll_number: r2, answers: [0, 1] }))).toEqual({ score: 2, max_score: 5 });
+
+    const res = await t.admin.get(`/api/exams/${examId}/export`).buffer(true).parse(binary);
+    expect(res.status).toBe(200);
+    const [, first] = readXlsx(res.body);
+    expect(first[2]).toBe(5);
   });
 });
