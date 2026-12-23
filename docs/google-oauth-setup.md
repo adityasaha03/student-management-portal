@@ -2,6 +2,8 @@
 
 Follow this guide to create a Google OAuth web client and save its credentials in `backend/.env`. You need a Google account, permission to create a Cloud project, and a local copy of the portal.
 
+> **Guide written on 18 December 2026.** Google occasionally changes menu names and locations in the Cloud Console. If a menu name differs from this guide, open [Google Auth Platform](https://console.cloud.google.com/auth/overview) and look for the setting by name.
+
 ## 1. Create a Google Cloud project
 
 1. Sign in to the [Google Cloud Console](https://console.cloud.google.com/).
